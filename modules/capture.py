@@ -99,6 +99,19 @@ def _should_prefer_graph_prompt(current_value, graph_value, opposite_graph_value
     return _looks_unresolved_prompt_text(current_text) and not _looks_unresolved_prompt_text(graph_text)
 
 
+_LORA_EXTENSIONS = {".bin", ".ckpt", ".gguf", ".pkl", ".pt", ".pt2", ".pth", ".safetensors", ".sft"}
+_LORA_TAG = re.compile(
+    r"<(lora|lyco):([^:<>\r\n]+):([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(:[^<>\r\n]+)?>",
+    re.IGNORECASE,
+)
+
+
+def _lora_display_name(name):
+    basename = os.path.basename(name.replace("\\", "/"))
+    stem, suffix = os.path.splitext(basename)
+    return stem if suffix.lower() in _LORA_EXTENSIONS else basename
+
+
 def _entries_by_node(entries):
     """Group metadata entries by source node while preserving occurrence order."""
     grouped = defaultdict(deque)
@@ -1314,37 +1327,33 @@ class Capture:
     @classmethod
     def get_lora_strings_and_hashes(cls, inputs_before_sampler_node):
 
-        def clean_name(n):
-            return os.path.splitext(os.path.basename(n))[0].replace('\\', '_').replace('/', '_').replace(' ', '_').replace(':', '_')
-
-        lora_assertion_re = re.compile(r"<(lora|lyco):([a-zA-Z0-9_\./\\-]+):([0-9.]+)>")
+        def clean_name(name):
+            return _lora_display_name(name).replace(" ", "_").replace(":", "_")
 
         prompt_texts = [
             val[1]
-            for key in [MetaField.POSITIVE_PROMPT, MetaField.NEGATIVE_PROMPT]
+            for key in (MetaField.POSITIVE_PROMPT, MetaField.NEGATIVE_PROMPT)
             for val in inputs_before_sampler_node.get(key, [])
             if isinstance(val[1], str)
         ]
-        prompt_joined = " ".join(prompt_texts).replace("\n", " ").replace("\r", " ").lower()
+        names_from_prompt, weights_from_prompt, hashes_from_prompt = [], [], []
+        tags_in_prompt = set()
 
-        lora_names = inputs_before_sampler_node.get(MetaField.LORA_MODEL_NAME, [])
-        lora_weights = inputs_before_sampler_node.get(MetaField.LORA_STRENGTH_MODEL, [])
-        lora_hashes = inputs_before_sampler_node.get(MetaField.LORA_MODEL_HASH, [])
+        def normalize_tag(match):
+            tag, raw_name, weight, extra = match.groups()
+            name = clean_name(raw_name)
+            numeric_weight = float(weight)
+            tags_in_prompt.add((name.casefold(), numeric_weight))
+            names_from_prompt.append(("prompt_parse", raw_name))
+            weights_from_prompt.append(("prompt_parse", numeric_weight))
+            hashes_from_prompt.append(("prompt_parse", calc_lora_hash(raw_name) or ""))
+            return f"<{tag}:{name}:{weight}{extra or ''}>"
 
-        lora_names_from_prompt, lora_weights_from_prompt, lora_hashes_from_prompt = [], [], []
-        if "<lora:" in prompt_joined:
-            for text in prompt_texts:
-                for _, name, weight in re.findall(lora_assertion_re, text.replace("\n", " ").replace("\r", " ")):
-                    lora_names_from_prompt.append(("prompt_parse", name))
-                    lora_weights_from_prompt.append(("prompt_parse", float(weight)))
-                    h = calc_lora_hash(name)
-                    # Preserve positional alignment even when a hash cannot be
-                    # resolved; otherwise the next LoRA hash shifts left.
-                    lora_hashes_from_prompt.append(("prompt_parse", h or ""))
+        updated_prompts = [_LORA_TAG.sub(normalize_tag, text) for text in prompt_texts]
 
-        all_names = lora_names + lora_names_from_prompt
-        all_weights = lora_weights + lora_weights_from_prompt
-        all_hashes = lora_hashes + lora_hashes_from_prompt
+        all_names = inputs_before_sampler_node.get(MetaField.LORA_MODEL_NAME, []) + names_from_prompt
+        all_weights = inputs_before_sampler_node.get(MetaField.LORA_STRENGTH_MODEL, []) + weights_from_prompt
+        all_hashes = inputs_before_sampler_node.get(MetaField.LORA_MODEL_HASH, []) + hashes_from_prompt
 
         inputs_before_sampler_node[MetaField.LORA_MODEL_NAME] = all_names
         inputs_before_sampler_node[MetaField.LORA_STRENGTH_MODEL] = all_weights
@@ -1353,40 +1362,45 @@ class Capture:
         grouped = defaultdict(list)
         weights_by_node = _entries_by_node(all_weights)
         hashes_by_node = _entries_by_node(all_hashes)
-        for name in all_names:
-            node_key = str(name[0])
-            weight_matches = weights_by_node.get(node_key)
-            hash_matches = hashes_by_node.get(node_key)
-            if not weight_matches or not hash_matches:
+        for node_id, raw_name, *_ in all_names:
+            weight_matches = weights_by_node.get(str(node_id))
+            hash_matches = hashes_by_node.get(str(node_id))
+            weight = weight_matches.popleft()[1] if weight_matches else None
+            file_hash = (hash_matches.popleft()[1] or "") if hash_matches else ""
+            if not isinstance(raw_name, str) or not raw_name.strip():
                 continue
-            weight = weight_matches.popleft()
-            hsh = hash_matches.popleft()
-            if not (name[1] and weight[1] is not None and hsh[1]):
+            try:
+                numeric_weight = float(weight)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            grouped[(hsh[1], weight[1])].append(clean_name(name[1]))
 
-        hashes_in_prompt = {
-            h[1].lower() for h in lora_hashes_from_prompt if h[1]
+            name = clean_name(raw_name)
+            # Known resources can share aliases. Without a hash, keep
+            # distinct names and only deduplicate identical prompt tags.
+            fallback_name = "" if file_hash else name.casefold()
+            grouped[(file_hash, fallback_name, numeric_weight)].append((name, weight))
+
+        hashes_in_prompt = {value.lower() for _, value in hashes_from_prompt if value}
+        canonical_rows = [
+            (file_hash, numeric_weight, *min(names, key=lambda entry: len(entry[0])))
+            for (file_hash, _, numeric_weight), names in grouped.items()
+        ]
+        hashed_tags = {
+            (name.casefold(), numeric_weight)
+            for file_hash, numeric_weight, name, _ in canonical_rows if file_hash
         }
 
         lora_strings, lora_hashes_list = [], []
-
-        for (hsh, weight), names in grouped.items():
-            canonical = min(names, key=len)
-            present = hsh.lower() in hashes_in_prompt
-            if not present:
-                lora_strings.append(f"<lora:{canonical}:{weight}>")
-            lora_hashes_list.append(f"{canonical}: {hsh}")
-
-        updated_prompts = []
-        if "<lora:" in prompt_joined:
-            for text in prompt_texts:
-                def replace(m):
-                    tag, raw_name, weight = m.group(1), m.group(2), m.group(3)
-                    return f"<{tag}:{clean_name(raw_name)}:{weight}>"
-                updated_prompts.append(lora_assertion_re.sub(replace, text))
-        else:
-            updated_prompts = prompt_texts
+        for file_hash, numeric_weight, name, weight in canonical_rows:
+            tag_key = (name.casefold(), numeric_weight)
+            if file_hash:
+                lora_hashes_list.append(f"{name}: {file_hash}")
+                if file_hash.lower() in hashes_in_prompt:
+                    continue
+            elif tag_key in hashed_tags:
+                continue
+            if tag_key not in tags_in_prompt:
+                lora_strings.append(f"<lora:{name}:{weight}>")
 
         lora_hashes_string = ", ".join(lora_hashes_list)
         return lora_strings, lora_hashes_string, updated_prompts
@@ -1838,7 +1852,12 @@ class Capture:
             _pair_entries_by_node(model_names, model_hashes)
         ):
             field_prefix = f"{prefix}_{index}"
-            model_info_dict[f"{field_prefix} name"] = os.path.splitext(os.path.basename(model_name[1]))[0]
+            name = model_name[1]
+            display_name = (
+                _lora_display_name(name) if meta_field_name == MetaField.LORA_MODEL_NAME
+                else os.path.splitext(os.path.basename(name))[0]
+            )
+            model_info_dict[f"{field_prefix} name"] = display_name
             model_info_dict[f"{field_prefix} hash"] = model_hash[1]
 
         return model_info_dict
@@ -1893,7 +1912,10 @@ class Capture:
             for name, h in _pair_entries_by_node(names, hashes):
                 if not h[1]:
                     continue
-                base_name = os.path.splitext(os.path.basename(name[1]))[0]
+                base_name = (
+                    _lora_display_name(name[1]) if prefix == "lora"
+                    else os.path.splitext(os.path.basename(name[1]))[0]
+                )
                 result[f"{prefix}:{base_name}"] = h[1]
             return result
 
