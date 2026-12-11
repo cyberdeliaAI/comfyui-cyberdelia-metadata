@@ -42,8 +42,8 @@ class ComposerMetadataTests(unittest.TestCase):
     def setUp(self):
         self.capture = fixture._load_capture()
         self.helper = sys.modules[self.capture.__package__+'.composer_metadata']
-        self.capture._resolved_node_texts.clear()
-        self.capture._resolved_composer_metadata.clear()
+        self.capture._captured_values().texts.clear()
+        self.capture._captured_values().composers.clear()
 
     def test_original_prompts_fallback_without_new_composer(self):
         positive, negative = self.capture._find_prompt_texts(graph(), None, sampler_node_id='sampler')
@@ -53,8 +53,8 @@ class ComposerMetadataTests(unittest.TestCase):
         self.assertEqual(negative, 'raw negative')
 
     def test_diagnostic_output_does_not_override_conditioning_roles(self):
-        self.capture._resolved_node_texts.update({'composer:5': 'Scene: compiled diagnostics', 'composer': 'Scene: compiled diagnostics'})
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().texts.update({'composer:5': 'Scene: compiled diagnostics', 'composer': 'Scene: compiled diagnostics'})
+        self.capture._captured_values().composers['composer'] = [payload()]
         positive, negative = self.capture._find_prompt_texts(graph(), None, sampler_node_id='sampler')
         self.assertIn('navy uniform', positive)
         self.assertNotIn('{outfit}', positive)
@@ -65,7 +65,7 @@ class ComposerMetadataTests(unittest.TestCase):
             self.assertIsNone(self.capture._follow_conditioning_to_clip_text(['composer', slot], graph(), None))
 
     def test_cyberkrea_with_disconnected_negative_recovers_negpip_source(self):
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().composers['composer'] = [payload()]
         positive, negative = self.capture._find_prompt_texts(graph(False, 'CyberKreaSampler'), None, sampler_node_id='sampler')
         self.assertIn('Character 2:', positive)
         self.assertEqual(negative, 'blurry, watermark')
@@ -74,8 +74,8 @@ class ComposerMetadataTests(unittest.TestCase):
         prompt = graph()
         prompt['context'] = {'class_type': 'Context Big (rgthree)', 'inputs': {'positive': ['composer', 1], 'negative': ['composer', 4]}}
         prompt['sampler']['inputs'].update(positive=['context', 4], negative=['context', 5])
-        self.capture._resolved_node_texts['context:15'] = 'irrelevant cached text'
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().texts['context:15'] = 'irrelevant cached text'
+        self.capture._captured_values().composers['composer'] = [payload()]
         positive, negative = self.capture._find_prompt_texts(prompt, None, sampler_node_id='sampler')
         self.assertEqual(positive, self.helper.positive_text(payload()))
         self.assertEqual(negative, 'blurry, watermark')
@@ -84,7 +84,7 @@ class ComposerMetadataTests(unittest.TestCase):
         prompt = graph()
         prompt['guider'] = {'class_type': 'CFGGuider', 'inputs': {'positive': ['composer', 1], 'negative': ['composer', 4]}}
         prompt['sampler'] = {'class_type': 'SamplerCustomAdvanced', 'inputs': {'guider': ['guider', 0]}}
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().composers['composer'] = [payload()]
         positive, negative = self.capture._find_prompt_texts(prompt, None, sampler_node_id='sampler')
         self.assertEqual(positive, self.helper.positive_text(payload()))
         self.assertEqual(negative, 'blurry, watermark')
@@ -93,18 +93,18 @@ class ComposerMetadataTests(unittest.TestCase):
         prompt = graph(False)
         prompt['guider'] = {'class_type': 'BasicGuider', 'inputs': {'conditioning': ['composer', 1]}}
         prompt['sampler'] = {'class_type': 'SamplerCustomAdvanced', 'inputs': {'guider': ['guider', 0]}}
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().composers['composer'] = [payload()]
         positive, negative = self.capture._find_prompt_texts(prompt, None, sampler_node_id='sampler')
         self.assertEqual(positive, self.helper.positive_text(payload()))
         self.assertEqual(negative, 'blurry, watermark')
 
     def test_batch_index_selects_matching_runtime_prompts(self):
-        self.capture._resolved_composer_metadata['composer'] = [payload(' first'), payload(' second')]
+        self.capture._captured_values().composers['composer'] = [payload(' first'), payload(' second')]
         pair = self.capture._find_prompt_texts(graph(), None, batch_index=1, sampler_node_id='sampler')
         self.assertIn('uniform second', pair[0])
         self.assertEqual(pair[1], 'blurry, watermark second')
-        self.capture._clear_resolved_texts()
-        self.assertEqual(self.capture._resolved_composer_metadata, {})
+        self.capture._capture_values.set(None)
+        self.assertEqual(self.capture._captured_values().composers, {})
 
     def test_cached_payload_reader_handles_real_output_wrapping_and_ignores_report(self):
         cached = [[object()], [[['tensor stand-in', {self.helper.METADATA_KEY: payload()}]]], [object()], [], [], ['human report']]
@@ -119,7 +119,7 @@ class ComposerMetadataTests(unittest.TestCase):
         extension = importlib.util.module_from_spec(spec)
         sys.modules[name] = extension
         spec.loader.exec_module(extension)
-        self.capture._resolved_composer_metadata['composer'] = [payload(' first'), payload(' second')]
+        self.capture._captured_values().composers['composer'] = [payload(' first'), payload(' second')]
         fields = extension.CAPTURE_FIELD_LIST['Krea2TwoCharacterComposer']
         meta = self.capture.MetaField
         select = lambda key: fields[key]['selector']('composer', graph()['composer'], graph(), {}, None, ({},), batch_index=1)
@@ -135,15 +135,13 @@ class ComposerMetadataTests(unittest.TestCase):
         prompt = graph()
         prompt['sampler']['inputs'].update(seed=123, sampler_name='euler', scheduler='beta')
         prompt['save'] = {'class_type': 'CyberdeliaSaveImageWithMetaData', 'inputs': {'images': ['sampler', 0]}}
-        hook = sys.modules[self.capture.__package__+'.hook']
-        hook.current_prompt = prompt
-        hook.current_extra_data = {}
-        hook.current_save_image_node_id = 'save'
         cached = [[], [[['tensor', {self.helper.METADATA_KEY: payload()}]]], [], [], [], ['diagnostic report']]
         class Cache:
             async def get(self, node_id):
                 return types.SimpleNamespace(outputs=cached) if node_id == 'composer' else None
-        hook.prompt_executer = types.SimpleNamespace(caches=types.SimpleNamespace(outputs=Cache()))
+        executor = types.SimpleNamespace(caches=types.SimpleNamespace(outputs=Cache()))
+        runtime = sys.modules[self.capture.__package__ + '.runtime']
+        self.capture.current_run.set(runtime.PromptRun(prompt, {}, executor))
         package = self.capture.__package__
         fixture._load_module(package+'.defs.samplers', ROOT/'modules/defs/samplers.py')
         trace = fixture._load_module(package+'.trace', ROOT/'modules/trace.py')
@@ -163,8 +161,8 @@ class ComposerMetadataTests(unittest.TestCase):
         graph_module.DynamicPrompt = lambda prompt: prompt
         sys.modules['comfy_execution'] = types.ModuleType('comfy_execution')
         sys.modules[graph_module.__name__] = graph_module
-        for _ in range(2):
-            captured = asyncio.run(self.capture.Capture.get_inputs())
+        async def check_capture():
+            captured = await self.capture.Capture.get_inputs()
             meta = self.capture.MetaField
             self.assertIn('navy uniform', captured[meta.POSITIVE_PROMPT][0][1])
             self.assertEqual(captured[meta.NEGATIVE_PROMPT][0][1], 'blurry, watermark')
@@ -176,8 +174,11 @@ class ComposerMetadataTests(unittest.TestCase):
             self.assertIn('navy uniform', result['Krea character 1 prompt'])
             self.assertIn('a.safetensors @ 0.75', result['Krea character 1 LoRAs'])
 
+        for _ in range(2):
+            asyncio.run(check_capture())
+
     def test_generated_pnginfo_keeps_three_prompts_and_original_negative(self):
-        self.capture._resolved_composer_metadata['composer'] = [payload()]
+        self.capture._captured_values().composers['composer'] = [payload()]
         inputs = defaultdict(list, {self.capture.MetaField.STEPS: [('sampler', 8)], self.capture.MetaField.SEED: [('sampler', 123)]})
         result = self.capture.Capture.gen_pnginfo_dict(inputs, defaultdict(list), graph(), sampler_node_id='sampler')
         self.assertIn('Scene: Two people in a garden', result['Positive prompt'])
@@ -191,7 +192,7 @@ class ComposerMetadataTests(unittest.TestCase):
         data = payload()
         data.update(model_family='zimage', edge_softness=32,
                     encoded_region_prompts=['encoded first branch', 'encoded second branch'])
-        self.capture._resolved_composer_metadata['composer'] = [data]
+        self.capture._captured_values().composers['composer'] = [data]
         positive, negative = self.capture._find_prompt_texts(prompt, None, sampler_node_id='sampler')
         self.assertIn('Character 2:', positive)
         self.assertEqual(negative, 'blurry, watermark')

@@ -81,10 +81,6 @@ def _load_node_module(output_dir, saved_pnginfo):
     )
     sys.modules["folder_paths"] = folder_paths
 
-    hook = types.ModuleType(f"{package_name}.hook")
-    hook.current_save_image_node_id = "save"
-    sys.modules[hook.__name__] = hook
-
     capture = types.ModuleType(f"{package_name}.capture")
 
     class FakeCapture:
@@ -134,7 +130,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_batch_images_receive_fresh_pnginfo_objects(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {"Positive prompt": f"prompt {batch_index}", "Steps": 8}
 
         node.gen_pnginfo = fake_gen_pnginfo
@@ -297,7 +293,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_rgthree_sampler_context_is_applied_before_parameters_are_written(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {"Positive prompt": "graph prompt", "Steps": 8}
 
         node.gen_pnginfo = fake_gen_pnginfo
@@ -316,7 +312,7 @@ class NodeMetadataTests(unittest.TestCase):
         starts = []
         partial_flags = []
 
-        async def fake_get_inputs(batch_index=0):
+        async def fake_get_inputs(batch_index=0, save_node_id=None):
             return {}
 
         def fake_trace(start_node_id, prompt):
@@ -353,7 +349,6 @@ class NodeMetadataTests(unittest.TestCase):
         )
         trace.find_sampler_node_id = staticmethod(lambda trace_tree: None)
 
-        self.node_module.hook.current_save_image_node_id = "save"
         prompt = {
             "save": {
                 "class_type": "CyberdeliaSaveImageWithMetaData",
@@ -395,7 +390,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_context_list_values_are_selected_per_batch_image(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {
                 "Positive prompt": f"prompt {batch_index}",
                 "Steps": 8,
@@ -415,7 +410,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_parameters_only_never_embeds_prompt_or_workflow_on_fallback(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {}
 
         node.gen_pnginfo = fake_gen_pnginfo
@@ -440,7 +435,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_parameters_only_stays_empty_when_no_parameters_are_available(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {}
 
         node.gen_pnginfo = fake_gen_pnginfo
@@ -470,7 +465,7 @@ class NodeMetadataTests(unittest.TestCase):
                     node = self.node_module.SaveImageWithMetaData()
 
                     async def fake_gen_pnginfo(
-                        prompt, prefer_nearest, batch_index=0
+                        prompt, prefer_nearest, batch_index=0, save_node_id=None
                     ):
                         return {
                             "Positive prompt": "private prompt",
@@ -498,7 +493,7 @@ class NodeMetadataTests(unittest.TestCase):
                 self.node_module._test_exif_inserts.clear()
                 node = self.node_module.SaveImageWithMetaData()
 
-                async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+                async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
                     return {}
 
                 node.gen_pnginfo = fake_gen_pnginfo
@@ -515,7 +510,7 @@ class NodeMetadataTests(unittest.TestCase):
     def test_full_scope_stores_fallback_parameters_without_json_quoting(self):
         node = self.node_module.SaveImageWithMetaData()
 
-        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+        async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
             return {}
 
         node.gen_pnginfo = fake_gen_pnginfo
@@ -544,7 +539,7 @@ class NodeMetadataTests(unittest.TestCase):
                 self.saved_pnginfo.clear()
                 node = self.node_module.SaveImageWithMetaData()
 
-                async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0):
+                async def fake_gen_pnginfo(prompt, prefer_nearest, batch_index=0, save_node_id=None):
                     return {"Positive prompt": "test prompt", "Steps": 8}
 
                 node.gen_pnginfo = fake_gen_pnginfo

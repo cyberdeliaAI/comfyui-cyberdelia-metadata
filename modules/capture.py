@@ -4,11 +4,12 @@ import json
 import os
 import re
 from collections import defaultdict, deque
-from . import hook
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from .runtime import current_run, find_save_node
 from .defs.captures import CAPTURE_FIELD_LIST
 from .defs.meta import MetaField
 from .defs.formatters import calc_lora_hash, calc_model_hash, extract_embedding_names, extract_embedding_hashes
-from .node_ids import SAVE_IMAGE_NODE_CLASS
 from .utils.log import print_warning
 
 from nodes import NODE_CLASS_MAPPINGS
@@ -31,21 +32,21 @@ class OutputCacheCompat:
 
 
 
-# ---------------------------------------------------------------------------
-# Runtime-resolved node text store.
-# Populated by Capture.get_inputs() after awaiting get_input_data() per node,
-# and seeded from hook.current_resolved_texts (CLIPTextEncode wrapper).
-# Keyed by node_id (str) -> resolved text (str or list[str]).
-# This is the only reliable source for wildcard-expanded / dynamic text.
-# ---------------------------------------------------------------------------
-_resolved_node_texts: dict = {}
-_resolved_composer_metadata: dict = {}
+@dataclass
+class _CaptureValues:
+    texts: dict = field(default_factory=dict)
+    composers: dict = field(default_factory=dict)
 
 
-def _clear_resolved_texts():
-    _resolved_composer_metadata.clear()
-    _resolved_node_texts.clear()
-    _resolved_node_texts.update(getattr(hook, "current_resolved_texts", {}))
+_capture_values = ContextVar("metadata_capture_values", default=None)
+
+
+def _captured_values():
+    values = _capture_values.get()
+    if values is None:
+        values = _CaptureValues()
+        _capture_values.set(values)
+    return values
 
 
 def _coerce_text_value(value, batch_index=0):
@@ -141,6 +142,27 @@ def _resolve_number_from_graph(value, prompt, input_keys=(), _visited=None):
         if resolved is not None:
             return resolved
     return None
+
+
+def _resolve_seed(node_inputs, prompt):
+    # The advanced samplers use noise_seed. Resolve linked widgets the same
+    # way as direct values so a valid zero also survives the fallback.
+    keys = ("noise_seed", "seed")
+    for key in keys:
+        seed = _resolve_number_from_graph(node_inputs.get(key), prompt, keys)
+        if seed is not None:
+            return int(seed)
+    return None
+
+
+def _resolve_sampler_seed(node, prompt):
+    inputs = node.get("inputs", {})
+    seed = _resolve_seed(inputs, prompt)
+    noise = inputs.get("noise")
+    if seed is None and _is_link(noise):
+        noise_node = prompt.get(str(noise[0]), {})
+        seed = _resolve_seed(noise_node.get("inputs", {}), prompt)
+    return seed
 
 
 def _build_upscale_stages(inputs, prompt, active_trace_tree=None):
@@ -407,7 +429,7 @@ def _resolve_text_from_graph(value, prompt, outputs, _visited=None, batch_index=
     # Check slot-specific key first, then plain node_id key.
     slot_key = f"{node_id}:{out_slot}"
     cached_text = _coerce_text_value(
-        _resolved_node_texts.get(slot_key) or _resolved_node_texts.get(node_id),
+        _captured_values().texts.get(slot_key) or _captured_values().texts.get(node_id),
         batch_index=batch_index,
     )
     if cached_text:
@@ -515,7 +537,7 @@ def _resolve_clip_text_encode_prompt(node_id, prompt, outputs, batch_index=0):
     # ── 1. Runtime-resolved text (populated by await get_input_data) ─────────
     # This is the only reliable source when "text" is wired from a dynamic
     # node (WildcardManager, StringConcatenate, etc.).
-    cached_text = _coerce_text_value(_resolved_node_texts.get(nid), batch_index=batch_index)
+    cached_text = _coerce_text_value(_captured_values().texts.get(nid), batch_index=batch_index)
     if cached_text:
         return cached_text
 
@@ -540,7 +562,7 @@ def _resolve_clip_text_encode_prompt(node_id, prompt, outputs, batch_index=0):
 
 
 def _composer_metadata_for_node(node_id, node, prompt, outputs, batch_index=0):
-    payloads = _resolved_composer_metadata.get(str(node_id), [])
+    payloads = _captured_values().composers.get(str(node_id), [])
     if payloads:
         return payloads[min(max(batch_index, 0), len(payloads) - 1)]
     # Older Composer releases lack the passive payload. Preserve their raw
@@ -612,7 +634,7 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
         text_output_slot = text_output_map.get(out_slot)
         if text_output_slot is not None:
             resolved = _coerce_text_value(
-                _resolved_node_texts.get(f"{src_id}:{text_output_slot}"),
+                _captured_values().texts.get(f"{src_id}:{text_output_slot}"),
                 batch_index=batch_index,
             )
             if resolved:
@@ -659,9 +681,8 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
     # ── Runtime-resolved text from any node that pushed it ────────────────
     # Nodes that compute their final text at runtime (LLM-based prompt
     # engineers, dynamic prompt expanders, etc.) can register their resolved
-    # text via hook.record_resolved_text(node_id, text) or by writing
-    # directly to current_resolved_texts. We honor that here so the metadata
-    # reflects what was actually encoded, not the raw widget.
+    # text via hook.record_resolved_text(node_id, text) so the metadata
+    # reflects what was actually encoded.
     #
     # Slot-aware lookup with cache-aware short-circuit:
     #
@@ -686,13 +707,13 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
     # as slot-aware, and a missing slot is treated as "no text here".
     slot_key = f"{src_id}:{out_slot}"
 
-    cached = _coerce_text_value(_resolved_node_texts.get(slot_key), batch_index=batch_index)
+    cached = _coerce_text_value(_captured_values().texts.get(slot_key), batch_index=batch_index)
     if cached:
         return cached
 
     # Is this node slot-aware? (has any "{nid}:*" entries)
     has_slot_entries = any(
-        k.startswith(f"{src_id}:") for k in _resolved_node_texts.keys()
+        k.startswith(f"{src_id}:") for k in _captured_values().texts.keys()
     )
 
     if has_slot_entries:
@@ -705,7 +726,7 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
     # No slot-specific entries — try the bare node_id key (single-output
     # nodes like the CLIPTextEncode runtime wrapper). Fall through to
     # widget extraction below if this also misses.
-    cached = _coerce_text_value(_resolved_node_texts.get(src_id), batch_index=batch_index)
+    cached = _coerce_text_value(_captured_values().texts.get(src_id), batch_index=batch_index)
     if cached:
         return cached
 
@@ -1032,7 +1053,7 @@ class Capture:
         return positive, negative
 
     @classmethod
-    async def get_inputs(cls, batch_index=0):
+    async def get_inputs(cls, batch_index=0, save_node_id=None):
         """
         Collect capturable field values from the active Save Image ancestry.
 
@@ -1047,50 +1068,34 @@ class Capture:
         from execution import get_input_data
         from comfy_execution.graph import DynamicPrompt
 
-        _clear_resolved_texts()
+        run = current_run.get()
+        # Each save call gets its own scratch values, even if multiple save
+        # nodes from the same prompt run in different tasks.
+        values = _CaptureValues(texts=dict(run.recorded_texts) if run is not None else {})
+        _capture_values.set(values)
         inputs = {}
-        prompt = hook.current_prompt
-        if not prompt:
+        if run is None or not run.prompt:
             return inputs
 
-        # Keep the executing save node selected by the hook. If a ComfyUI
-        # version did not provide it, fall back to the first matching node.
-        # Restrict expensive input/cache probing to that save node's ancestry;
-        # unrelated workflow branches cannot contribute metadata anyway.
-        save_node_id = hook.current_save_image_node_id
-        if save_node_id not in prompt and str(save_node_id) in prompt:
-            save_node_id = str(save_node_id)
-        if (save_node_id not in prompt
-                or prompt[save_node_id].get("class_type") != SAVE_IMAGE_NODE_CLASS):
-            save_node_id = next(
-                (
-                    node_id for node_id, node in prompt.items()
-                    if node.get("class_type") == SAVE_IMAGE_NODE_CLASS
-                ),
-                None,
-            )
-        hook.current_save_image_node_id = save_node_id if save_node_id is not None else -1
+        prompt = run.prompt
+        save_node_id = find_save_node(prompt, save_node_id)
         active_node_ids = (
             set(Trace.trace(save_node_id, prompt)) if save_node_id is not None else None
         )
+        extra_data = run.extra_data
 
-        extra_data = hook.current_extra_data
-
-        # Pass the raw cache object directly to get_input_data — it knows how
-        # to use HierarchicalCache (async) natively. OutputCacheCompat is only
-        # used by our own sync graph-walking helpers (validate, selector, etc.).
         raw_outputs = None
-        outputs = None   # sync-safe compat wrapper for validate/selector calls
-        if hook.prompt_executer and hook.prompt_executer.caches:
-            raw_outputs = hook.prompt_executer.caches.outputs
-            # OutputCacheCompat for sync helpers only — NOT passed to get_input_data
+        outputs = None
+        caches = getattr(run.executor, "caches", None)
+        if caches is not None:
+            raw_outputs = caches.outputs
             outputs = (
                 raw_outputs
                 if hasattr(raw_outputs, "get_output_cache")
                 else OutputCacheCompat(raw_outputs)
             )
 
-        # ── Bulk-populate _resolved_node_texts from HierarchicalCache ──────────
+        # ── Bulk-populate values.texts from HierarchicalCache ──────────
         # cache.get(node_id) returns a CacheEntry with .outputs — scan every
         # node now so _resolve_text_from_graph can find runtime values.
         if raw_outputs is not None:
@@ -1110,12 +1115,12 @@ class Capture:
                         if prompt.get(_nid, {}).get("class_type") in COMPOSER_CLASSES:
                             payloads = cached_payloads(_entry_outputs)
                             if payloads:
-                                _resolved_composer_metadata[str(_nid)] = payloads
+                                values.composers[str(_nid)] = payloads
                         for _si, _sv in enumerate(_entry_outputs):
                             if _has_text_value(_sv):
-                                _resolved_node_texts[f"{_nid}:{_si}"] = _sv
-                                if str(_nid) not in _resolved_node_texts:
-                                    _resolved_node_texts[str(_nid)] = _sv
+                                values.texts[f"{_nid}:{_si}"] = _sv
+                                if str(_nid) not in values.texts:
+                                    values.texts[str(_nid)] = _sv
                     except Exception:
                         pass
 
@@ -1178,18 +1183,21 @@ class Capture:
                                         if isinstance(_slot, list) and len(_slot) == 1:
                                             _slot = _slot[0]
                                         if isinstance(_slot, str) and _slot.strip():
-                                            _resolved_node_texts[str(node_id)] = _slot
+                                            values.texts[str(node_id)] = _slot
                         except Exception:
                             pass
 
             # ── Store resolved text + probe async cache for this node ─────────
             _rid = str(node_id)
 
-            # Scan CacheEntry objects that DO have ui.meta.node_id (display nodes).
-            # Pure compute nodes (CLIPTextEncode etc.) have ui=None so we can't
-            # identify them by cache key — we rely on get_input_data instead.
-            if raw_outputs is not None and not _resolved_node_texts.get("__cache_scanned__"):
-                _resolved_node_texts["__cache_scanned__"] = "1"
+            # Legacy caches sometimes expose display node ids only via UI
+            # metadata. The shared store on newer ComfyUI versions can also
+            # contain other prompts, so use only the prompt-aware get() above.
+            if (
+                raw_outputs is not None and not hasattr(raw_outputs, "prompts")
+                and not values.texts.get("__cache_scanned__")
+            ):
+                values.texts["__cache_scanned__"] = "1"
                 _cache_dict = getattr(raw_outputs, "cache", {})
                 for _entry in _cache_dict.values():
                     try:
@@ -1204,9 +1212,9 @@ class Capture:
                             continue
                         for _si, _sv in enumerate(_entry_outputs):
                             if _has_text_value(_sv):
-                                _resolved_node_texts[f"{_entry_nid}:{_si}"] = _sv
-                                if _entry_nid not in _resolved_node_texts:
-                                    _resolved_node_texts[_entry_nid] = _sv
+                                values.texts[f"{_entry_nid}:{_si}"] = _sv
+                                if _entry_nid not in values.texts:
+                                    values.texts[_entry_nid] = _sv
                     except Exception:
                         pass
 
@@ -1219,8 +1227,8 @@ class Capture:
                         _rd.get(_tkey), batch_index=batch_index
                     )
                     if _tv:
-                        if _rid not in _resolved_node_texts:
-                            _resolved_node_texts[_rid] = _tv
+                        if _rid not in values.texts:
+                            values.texts[_rid] = _tv
                         break
 
             for node_class, metas in CAPTURE_FIELD_LIST.items():
@@ -1482,6 +1490,7 @@ class Capture:
         pnginfo["Positive prompt"] = positive.strip()
         pnginfo["Negative prompt"] = negative.strip()
 
+        seed_sampler_id = sampler_node_id
         if not extract(MetaField.STEPS, "Steps"):
             # Fallback: read critical sampler fields directly from the prompt graph.
             # This handles the case where Trace found the sampler but CAPTURE_FIELD_LIST
@@ -1509,31 +1518,8 @@ class Capture:
                     inputs_before_sampler_node[MetaField.SCHEDULER] = [(_nid, _ni.get("scheduler", "normal"))]
                 if not inputs_before_sampler_node.get(MetaField.CFG):
                     inputs_before_sampler_node[MetaField.CFG] = [(_nid, _ni["cfg"])]
-                _seed = _ni.get("seed")
-                if not inputs_before_sampler_node.get(MetaField.SEED):
-                    if not _is_link(_seed):
-                        inputs_before_sampler_node[MetaField.SEED] = [(_nid, _seed)]
-                    else:
-                        # Follow seed link chain to resolve actual value
-                        _cur = _seed
-                        _visited_seed = set()
-                        while _is_link(_cur) and str(_cur[0]) not in _visited_seed:
-                            _visited_seed.add(str(_cur[0]))
-                            _src = prompt.get(str(_cur[0]))
-                            if _src is None:
-                                break
-                            _si = _src.get("inputs", {})
-                            for _sk in ("seed", "noise_seed", "value"):
-                                _sv = _si.get(_sk)
-                                if isinstance(_sv, (int, float)):
-                                    inputs_before_sampler_node[MetaField.SEED] = [(_nid, int(_sv))]
-                                    _cur = None
-                                    break
-                                elif _is_link(_sv):
-                                    _cur = _sv
-                                    break
-                            else:
-                                break
+                if seed_sampler_id is None:
+                    seed_sampler_id = _nid
             if not extract(MetaField.STEPS, "Steps"):
                 print_warning("Steps are empty, full metadata won't be added!")
                 if not allow_partial:
@@ -1563,48 +1549,23 @@ class Capture:
         # ── Seed ─────────────────────────────────────────────────────────────
         extract(MetaField.SEED, "Seed")
 
-        # If seed is still missing, resolve it by following links through the graph
         if "Seed" not in pnginfo:
-            _seed_resolved = None
-            # Find the primary KSampler and follow its seed link
-            for _nid, _node in prompt.items():
-                _ni = _node.get("inputs", {})
-                if _node.get("class_type") == "KSampler" and "steps" in _ni:
-                    _seed_val = _ni.get("seed")
-                    if isinstance(_seed_val, (int, float)):
-                        _denoise = _ni.get("denoise", 1.0)
-                        if isinstance(_denoise, (int, float)) and _denoise >= 1.0:
-                            _seed_resolved = int(_seed_val)
+            sampler = prompt.get(str(seed_sampler_id))
+            if sampler is not None:
+                seed = _resolve_sampler_seed(sampler, prompt)
+            else:
+                seed = None
+                for node in prompt.values():
+                    if node.get("class_type") not in {"KSampler", "KSamplerAdvanced"}:
+                        continue
+                    inputs = node.get("inputs", {})
+                    denoise = inputs.get("denoise", 1.0)
+                    if isinstance(denoise, (int, float)) and denoise >= 1.0:
+                        seed = _resolve_sampler_seed(node, prompt)
+                        if seed is not None:
                             break
-                    elif _is_link(_seed_val):
-                        # Follow the link chain to find the actual seed value
-                        _visited_seed = set()
-                        _cur = _seed_val
-                        while _is_link(_cur) and str(_cur[0]) not in _visited_seed:
-                            _visited_seed.add(str(_cur[0]))
-                            _src_node = prompt.get(str(_cur[0]))
-                            if _src_node is None:
-                                break
-                            _src_inputs = _src_node.get("inputs", {})
-                            # Check for direct seed value on this node
-                            for _sk in ("seed", "noise_seed", "value"):
-                                _sv = _src_inputs.get(_sk)
-                                if isinstance(_sv, (int, float)):
-                                    _seed_resolved = int(_sv)
-                                    break
-                                elif _is_link(_sv):
-                                    _cur = _sv
-                                    break
-                            else:
-                                break
-                            if _seed_resolved is not None:
-                                break
-                    if _seed_resolved is not None:
-                        _denoise = _ni.get("denoise", 1.0)
-                        if isinstance(_denoise, (int, float)) and _denoise >= 1.0:
-                            break
-            if _seed_resolved is not None:
-                pnginfo["Seed"] = str(_seed_resolved)
+            if seed is not None:
+                pnginfo["Seed"] = str(seed)
 
         # ── Size (extracted before Model so order matches Forge Neo) ─────────
         image_width_data = inputs_before_sampler_node.get(MetaField.IMAGE_WIDTH, [[None]])
@@ -1705,18 +1666,18 @@ class Capture:
         selected_sampler = (
             prompt.get(str(sampler_node_id)) if sampler_node_id is not None else None
         )
-        sampler_with_fields = None
-        if selected_sampler is not None:
-            sampler_inputs = selected_sampler.get("inputs", {})
-            if {"seed", "steps", "cfg", "sampler_name", "scheduler"} & set(sampler_inputs):
-                sampler_with_fields = (str(sampler_node_id), selected_sampler)
+        sampler_fields = {"seed", "noise_seed", "steps", "cfg", "sampler_name", "scheduler"}
+        if selected_sampler is None:
+            sampler_with_fields = Trace.find_node_with_fields(prompt, sampler_fields)
+        elif sampler_fields & selected_sampler.get("inputs", {}).keys():
+            sampler_with_fields = (str(sampler_node_id), selected_sampler)
+        else:
+            sampler_with_fields = (None, None)
 
         resolved = {
             "prompt": Trace.find_node_with_fields(prompt, {"positive", "negative"}),
             "denoise": Trace.find_node_with_fields(prompt, {"denoise"}),
-            "sampler": sampler_with_fields or Trace.find_node_with_fields(
-                prompt, {"seed", "steps", "cfg", "sampler_name", "scheduler"}
-            ),
+            "sampler": sampler_with_fields,
             "size": Trace.find_node_with_fields(prompt, {"width", "height"}),
             "model": Trace.find_node_with_fields(prompt, {"ckpt_name"}),
         }
@@ -1751,16 +1712,13 @@ class Capture:
             for key, meta in {
                 "sampler_name": MetaField.SAMPLER_NAME,
                 "scheduler": MetaField.SCHEDULER,
-                "seed": MetaField.SEED,
                 "steps": MetaField.STEPS,
                 "cfg": MetaField.CFG,
             }.items():
                 _append_metadata(meta, node_id, inputs.get(key))
+            _append_metadata(MetaField.SEED, node_id, _resolve_sampler_seed(node, prompt))
         else:
-            # ── SamplerCustomAdvanced topology ────────────────────────────────
-            # Find any node that links to a GUIDER (cfg_guider input) and
-            # has NOISE / SIGMAS / SAMPLER links — that is the top-level sampler.
-            # Then trace its sub-nodes to gather seed, steps, cfg, sampler_name.
+            # Follow linked settings for SamplerCustomAdvanced-style nodes.
             custom_candidates = (
                 [(str(sampler_node_id), selected_sampler)]
                 if selected_sampler is not None else prompt.items()
@@ -1769,14 +1727,7 @@ class Capture:
                 ni = node.get("inputs", {})
                 if not (_is_link(ni.get("cfg_guider")) or _is_link(ni.get("guider"))):
                     continue
-                # Found a SamplerCustomAdvanced-style node
-                # Seed: follow noise link -> RandomNoise node
-                noise_link = ni.get("noise")
-                if _is_link(noise_link):
-                    noise_node = prompt.get(str(noise_link[0]))
-                    if noise_node:
-                        seed = noise_node.get("inputs", {}).get("noise_seed")                                or noise_node.get("inputs", {}).get("seed")
-                        _append_metadata(MetaField.SEED, str(noise_link[0]), seed)
+                _append_metadata(MetaField.SEED, nid, _resolve_sampler_seed(node, prompt))
                 # Steps + scheduler: follow sigmas link -> BasicScheduler etc.
                 sigmas_link = ni.get("sigmas")
                 if _is_link(sigmas_link):

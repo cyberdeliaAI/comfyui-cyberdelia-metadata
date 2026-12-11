@@ -76,11 +76,11 @@ class CyberMOSSMetadataTests(unittest.TestCase):
         sys.modules.update(self.saved_modules)
 
     def capture_graph(self, prompt):
-        hook = sys.modules[self.capture.__package__ + '.hook']
-        hook.current_prompt = prompt
-        hook.current_extra_data = {}
-        hook.current_save_image_node_id = 'save'
-        hook.prompt_executer = None
+        return asyncio.run(self._capture_graph(prompt))
+
+    async def _capture_graph(self, prompt):
+        runtime = sys.modules[self.capture.__package__ + '.runtime']
+        self.capture.current_run.set(runtime.PromptRun(prompt, {}, None))
         for node in prompt.values():
             self.capture.NODE_CLASS_MAPPINGS[node['class_type']] = type('HostNode', (), {})
         self.capture.NODE_CLASS_MAPPINGS['CyberMOSSEmptyLatent'] = type('Latent', (), {
@@ -96,7 +96,7 @@ class CyberMOSSMetadataTests(unittest.TestCase):
         graph_module = types.ModuleType('comfy_execution.graph')
         graph_module.DynamicPrompt = lambda prompt: prompt
         sys.modules[graph_module.__name__] = graph_module
-        captured = asyncio.run(self.capture.Capture.get_inputs())
+        captured = await self.capture.Capture.get_inputs()
         trace = self.Trace.trace('save', prompt)
         sampler = self.Trace.find_sampler_node_id(trace)
         primary = self.Trace.filter_inputs_by_trace_tree(captured, self.Trace.trace(sampler, prompt), True)

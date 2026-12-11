@@ -45,8 +45,13 @@ class TraceTests(unittest.TestCase):
         cls.trace_module = _load_trace()
         cls.Trace = cls.trace_module.Trace
 
-    def setUp(self):
-        self.Trace._trace_cache.clear()
+    def trace_in_run(self, prompt, *node_ids):
+        runtime = sys.modules[f"{self.trace_module.__package__}.runtime"]
+        token = runtime.current_run.set(runtime.PromptRun(prompt, {}, None))
+        try:
+            return [self.Trace.trace(node_id, prompt) for node_id in node_ids]
+        finally:
+            runtime.current_run.reset(token)
 
     def test_follows_source_node_but_not_output_slot(self):
         prompt = {
@@ -107,8 +112,8 @@ class TraceTests(unittest.TestCase):
             "b": {"class_type": "NodeB", "inputs": {"source": ["a", 0]}},
         }
 
-        from_a = self.Trace.trace("a", prompt)
-        from_b = self.Trace.trace("b", prompt)
+        from_a, from_b, reused_a = self.trace_in_run(prompt, "a", "b", "a")
+        self.assertIs(from_a, reused_a)
 
         self.assertEqual(from_a, {"a": (0, "NodeA"), "b": (1, "NodeB")})
         self.assertEqual(from_b, {"b": (0, "NodeB"), "a": (1, "NodeA")})
@@ -125,8 +130,8 @@ class TraceTests(unittest.TestCase):
             "b": {"class_type": "NodeB", "inputs": {"source": ["a", 0]}},
         }
 
-        first = self.Trace.trace("save", first_prompt)
-        second = self.Trace.trace("save", second_prompt)
+        first, = self.trace_in_run(first_prompt, "save")
+        second, = self.trace_in_run(second_prompt, "save")
 
         self.assertEqual(first["a"][0], 1)
         self.assertEqual(first["b"][0], 2)

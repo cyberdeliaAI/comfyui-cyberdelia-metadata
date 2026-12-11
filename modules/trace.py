@@ -1,11 +1,10 @@
 from collections import deque, defaultdict
 from .defs.samplers import SAMPLERS
 from .utils.log import print_warning
+from .runtime import current_run
 from .switching import active_inputs, metadata_source_link
 
 class Trace:
-    _trace_cache = {}
-
     @staticmethod
     def _resolve_node_id(node_id, prompt):
         """Return the key used by *prompt* for a potential node id.
@@ -101,21 +100,17 @@ class Trace:
         if resolved_start_node_id is None:
             return {}
 
-        # A graph's node classes alone are not a safe cache identity: two
-        # prompts can contain the same nodes/classes but connect them
-        # differently, and two starts in a cycle can reach the same node set
-        # at different distances.  Prompt identity + resolved start is exact
-        # for the lifetime of a generation; hook.pre_execute clears the cache
-        # before the next prompt is run.
-        cache_key = (id(prompt), resolved_start_node_id)
-        if cache_key in cls._trace_cache:
-            return cls._trace_cache[cache_key]
+        # Cache by start node only within the lifetime of this exact graph.
+        run = current_run.get()
+        cache = run.traces if run is not None and prompt is run.prompt else {}
+        if resolved_start_node_id in cache:
+            return cache[resolved_start_node_id]
 
         trace_tree = {}
         def build_trace(nid, node, dist):
             trace_tree[nid] = (dist, node.get("class_type", ""))
         cls._bfs_traverse(resolved_start_node_id, prompt, build_trace)
-        cls._trace_cache[cache_key] = trace_tree
+        cache[resolved_start_node_id] = trace_tree
         return trace_tree
 
     @classmethod

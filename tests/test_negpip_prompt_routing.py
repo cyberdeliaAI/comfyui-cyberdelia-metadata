@@ -36,10 +36,6 @@ def _load_capture():
     package.__path__ = [str(ROOT / "modules")]
     sys.modules[package_name] = package
 
-    hook = types.ModuleType(f"{package_name}.hook")
-    hook.current_resolved_texts = {}
-    sys.modules[hook.__name__] = hook
-
     defs = types.ModuleType(f"{package_name}.defs")
     defs.__path__ = [str(ROOT / "modules" / "defs")]
     sys.modules[defs.__name__] = defs
@@ -195,7 +191,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
         }
         # Reproduce the execution cache: slot 3 and the bare node key contain
         # compiled_prompt, while conditioning slots 1/2 contain no strings.
-        self.capture._resolved_node_texts.update({
+        self.capture._captured_values().texts.update({
             "negpip": "photorealistic portrait, (lowres:-1)",
             "negpip:3": "photorealistic portrait, (lowres:-1)",
         })
@@ -204,7 +200,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
                 prompt, outputs=None, sampler_node_id="sampler"
             )
         finally:
-            self.capture._resolved_node_texts.clear()
+            self.capture._captured_values().texts.clear()
 
         self.assertEqual(
             actual,
@@ -397,7 +393,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
         # scheduler and text fields). Before the fix, any such slot cache made
         # the conditioning walk stop on the first Context node. NegPiP itself
         # also exposes compiled_prompt on slot 3, which must stay ignored.
-        self.capture._resolved_node_texts.update({
+        self.capture._captured_values().texts.update({
             "sampler_context:12": "multistep/dpmpp_2m",
             "main_context:13": "beta57",
             "prompt_context:17": "unrelated context text",
@@ -409,7 +405,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
                 prompt, outputs=None, sampler_node_id="sampler"
             )
         finally:
-            self.capture._resolved_node_texts.clear()
+            self.capture._captured_values().texts.clear()
 
         self.assertEqual(
             actual,
@@ -511,7 +507,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
 
         # The conditioning used by Context Big is output 0, while this node's
         # exact expanded prompt is returned on STRING output 1.
-        self.capture._resolved_node_texts.update({
+        self.capture._captured_values().texts.update({
             "positive:1": "formatted positive",
             "negative:1": "formatted negative",
         })
@@ -520,7 +516,7 @@ class NegPipPromptRoutingTests(unittest.TestCase):
                 prompt, "selected_context"
             )
         finally:
-            self.capture._resolved_node_texts.clear()
+            self.capture._captured_values().texts.clear()
 
         self.assertEqual(actual, ("formatted positive", "formatted negative"))
 
@@ -759,13 +755,13 @@ class NegPipPromptRoutingTests(unittest.TestCase):
                 "inputs": {"text": "negative"},
             },
         }
-        self.capture._resolved_node_texts["positive"] = ["", "batch two"]
+        self.capture._captured_values().texts["positive"] = ["", "batch two"]
         try:
             actual = self.capture._find_prompt_texts(
                 prompt, outputs=None, batch_index=1, sampler_node_id="sampler"
             )
         finally:
-            self.capture._resolved_node_texts.clear()
+            self.capture._captured_values().texts.clear()
 
         self.assertEqual(actual, ("batch two", "negative"))
 

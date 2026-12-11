@@ -86,10 +86,6 @@ def _load_node_module(output_dir, saved_paths):
     )
     install("folder_paths", folder_paths)
 
-    hook = types.ModuleType(f"{package_name}.hook")
-    hook.current_save_image_node_id = "save"
-    install(hook.__name__, hook)
-
     capture = types.ModuleType(f"{package_name}.capture")
 
     class FakeCapture:

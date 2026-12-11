@@ -14,7 +14,7 @@ from enum import Enum
 
 import folder_paths
 
-from .. import hook
+from ..runtime import find_save_node
 from ..capture import Capture
 from ..trace import Trace
 from ..utils.log import print_warning
@@ -114,6 +114,7 @@ class SaveImageWithMetaData:
             },
             "hidden": {
                 "prompt": "PROMPT",
+                "unique_id": "UNIQUE_ID",
                 "extra_pnginfo": "EXTRA_PNGINFO"
             },
         }
@@ -238,7 +239,7 @@ class SaveImageWithMetaData:
                     extra_pnginfo=None, extra_metadata=None, output_format="png",
                     quality="max", metadata_scope="full",
                     include_batch_num=True, prefer_nearest=True, pnginfo_dict=None,
-                    context=None):
+                    context=None, unique_id=None):
 
         metadata_scope = MetadataScope(metadata_scope)
         extra_metadata = extra_metadata or {}
@@ -260,7 +261,9 @@ class SaveImageWithMetaData:
         # the prompt string that was actually used to generate it.
         if needs_metadata and not is_list_batch:
             # batch_index=0 is always correct for a single image
-            pnginfo_dict = pnginfo_dict or await self.gen_pnginfo(prompt, prefer_nearest, batch_index=0)
+            pnginfo_dict = pnginfo_dict or await self.gen_pnginfo(
+                prompt, prefer_nearest, save_node_id=unique_id
+            )
 
         # Use batch_index=0 for filename formatting (consistent across the batch)
         if pnginfo_dict is not None:
@@ -270,7 +273,7 @@ class SaveImageWithMetaData:
             pnginfo_dict = fmt_pnginfo
         elif needs_metadata:
             fmt_pnginfo = self.apply_rgthree_context(
-                await self.gen_pnginfo(prompt, prefer_nearest, batch_index=0),
+                await self.gen_pnginfo(prompt, prefer_nearest, save_node_id=unique_id),
                 context,
                 batch_index=0,
             )
@@ -313,7 +316,8 @@ class SaveImageWithMetaData:
                 else:
                     current_pnginfo_dict = self.apply_rgthree_context(
                         await self.gen_pnginfo(
-                            prompt, prefer_nearest, batch_index=batch_number
+                            prompt, prefer_nearest, batch_index=batch_number,
+                            save_node_id=unique_id,
                         ),
                         context,
                         batch_index=batch_number,
@@ -602,9 +606,10 @@ class SaveImageWithMetaData:
         return metadata
 
     @classmethod
-    async def gen_pnginfo(cls, prompt, prefer_nearest, batch_index=0):
-        inputs = await Capture.get_inputs(batch_index=batch_index)
-        save_node_id = hook.current_save_image_node_id
+    async def gen_pnginfo(cls, prompt, prefer_nearest, batch_index=0, save_node_id=None):
+        prompt = prompt or {}
+        save_node_id = find_save_node(prompt, save_node_id)
+        inputs = await Capture.get_inputs(batch_index=batch_index, save_node_id=save_node_id)
         context_node_id = cls._linked_prompt_input_source(
             prompt, save_node_id, "context"
         )
@@ -671,7 +676,7 @@ class SaveImageWithMetaData:
                 seed = pnginfo_dict.get("Seed")
                 if seed is None:
                     print_warning("Seed not found in pnginfo_dict!")
-                filename = filename.replace(segment, str(seed or ""))
+                filename = filename.replace(segment, str(seed) if seed is not None else "")
 
             elif key in {"width", "height"}:
                 size = pnginfo_dict.get("Size", "x").split("x")

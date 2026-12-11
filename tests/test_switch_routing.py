@@ -43,7 +43,7 @@ def graph(enabled, linked=True, negative_socket=False):
 class SwitchRoutingTests(unittest.TestCase):
     def setUp(self):
         self.capture = fixture._load_capture()
-        self.capture._clear_resolved_texts()
+        self.capture._capture_values.set(None)
         package = self.capture.__package__
         fixture._load_module(package+'.defs.samplers', ROOT/'modules/defs/samplers.py')
         self.trace = fixture._load_module(package+'.trace', ROOT/'modules/trace.py').Trace
@@ -121,9 +121,8 @@ class SwitchRoutingTests(unittest.TestCase):
             cache = {}
             async def get(self, node_id):
                 return types.SimpleNamespace(outputs=cached_composer) if node_id == 'composer' else None
-        hook = sys.modules[package+'.hook']
-        hook.current_extra_data = {}
-        hook.prompt_executer = types.SimpleNamespace(caches=types.SimpleNamespace(outputs=Cache()))
+        runtime = sys.modules[package + '.runtime']
+        executor = types.SimpleNamespace(caches=types.SimpleNamespace(outputs=Cache()))
         execution = types.ModuleType('execution')
         async def get_input_data(inputs, *args):
             return ({key: [value] for key, value in inputs.items()}, {}, {})
@@ -133,6 +132,26 @@ class SwitchRoutingTests(unittest.TestCase):
         graph_module.DynamicPrompt = lambda prompt: prompt
         sys.modules['comfy_execution'] = types.ModuleType('comfy_execution')
         sys.modules[graph_module.__name__] = graph_module
+
+        async def check_capture(enabled, prompt):
+            capture.current_run.set(runtime.PromptRun(prompt, {}, executor))
+            captured = await capture.Capture.get_inputs()
+            overrides = capture.Capture.resolve_context_prompts(prompt, 'context')
+            # A bypassed rgthree context can leave the save node without an
+            # explicit context connection. Both save routes must stay correct.
+            for prompt_overrides in (None, overrides):
+                result = capture.Capture.gen_pnginfo_dict(
+                    captured, defaultdict(list), prompt, sampler_node_id='sampler',
+                    active_trace_tree=self.trace.trace('save', prompt), prompt_overrides=prompt_overrides)
+                if enabled:
+                    self.assertIn('Character 2:', result['Positive prompt'])
+                    self.assertIn('composer', capture._captured_values().composers)
+                    continue
+                self.assertEqual(result['Positive prompt'], normal_prompt)
+                self.assertEqual(result['Negative prompt'], 'normal negative')
+                self.assertNotIn('composer', capture._captured_values().composers)
+                self.assertFalse(captured.get(meta.LORA_MODEL_NAME))
+                self.assertFalse(any(key.startswith('Krea character') for key in result))
 
         # Preserve the cache across ON -> OFF -> OFF, just as cached execution does.
         for enabled in (True, False, False):
@@ -144,26 +163,7 @@ class SwitchRoutingTests(unittest.TestCase):
             prompt['composer']['inputs']['latent'] = ['latent', 0]
             prompt['sampler']['inputs']['latent_image'] = ['composer', 2]
             prompt['normal']['inputs']['positive'] = normal_prompt
-            hook.current_prompt = prompt
-            hook.current_save_image_node_id = 'save'
-            self.trace._trace_cache.clear()
-            captured = asyncio.run(capture.Capture.get_inputs())
-            overrides = capture.Capture.resolve_context_prompts(prompt, 'context')
-            # A bypassed rgthree context can leave the save node without an
-            # explicit context connection. Both save routes must stay correct.
-            for prompt_overrides in (None, overrides):
-                result = capture.Capture.gen_pnginfo_dict(
-                    captured, defaultdict(list), prompt, sampler_node_id='sampler',
-                    active_trace_tree=self.trace.trace('save', prompt), prompt_overrides=prompt_overrides)
-                if enabled:
-                    self.assertIn('Character 2:', result['Positive prompt'])
-                    self.assertIn('composer', capture._resolved_composer_metadata)
-                    continue
-                self.assertEqual(result['Positive prompt'], normal_prompt)
-                self.assertEqual(result['Negative prompt'], 'normal negative')
-                self.assertNotIn('composer', capture._resolved_composer_metadata)
-                self.assertFalse(captured.get(meta.LORA_MODEL_NAME))
-                self.assertFalse(any(key.startswith('Krea character') for key in result))
+            asyncio.run(check_capture(enabled, prompt))
 
     def test_unknown_boolean_and_cycles_do_not_crash_or_guess(self):
         helper = sys.modules[self.capture.__package__+'.switching']
