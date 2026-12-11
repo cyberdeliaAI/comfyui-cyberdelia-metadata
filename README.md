@@ -19,6 +19,15 @@ Adds a Cyberdelia save node that writes structured metadata to PNG, JPG, or WebP
 
 Writing prompt and sampler info into a PNG sounds simple, but breaks down in real workflows. This release is focused on the rough edges:
 
+### Version 2.3.2 — ComfyUI 0.48 and LoRA Manager fixes
+
+- Restores metadata capture on ComfyUI 0.48 and keeps captured data scoped to
+  each workflow when runs overlap.
+- Recovers literal and linked `noise_seed` values, including zero, for saved
+  metadata and `%seed%` filenames.
+- Captures single and multiple active LoRAs from LoRA Manager, including
+  subfolder names. Keeps LoRA prompt tags when a file hash cannot be resolved.
+
 ### Version 2.3.1 — Z-Image Two Character Composer
 
 - Captures shared scene, both character prompts, original negative and regional
