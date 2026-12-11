@@ -72,17 +72,18 @@ def _get_hub_combined_string(node_id, obj, prompt, extra_data, outputs, input_da
     Get the combined LoRA string from LoraMetadataHub.
 
     Primary source: the node's runtime output slot 1 (combined_loras),
-    available in _resolved_node_texts after the bulk cache scan.
+    available to capture after the bulk cache scan.
     Fallback: parse loras_X inputs from input_data (works when inputs are
     hardcoded strings, not links).
     """
     # Primary: use the resolved output string from the cache
     try:
-        from ...capture import _resolved_node_texts
+        from ...capture import _captured_values
+        texts = _captured_values().texts
         nid = str(node_id)
         combined = (
-            _resolved_node_texts.get(f"{nid}:1")   # slot 1 = combined_loras
-            or _resolved_node_texts.get(nid)
+            texts.get(f"{nid}:1")   # slot 1 = combined_loras
+            or texts.get(nid)
         )
         if combined and isinstance(combined, str):
             # Strip leading "None, " entries produced when some loras_X inputs are empty

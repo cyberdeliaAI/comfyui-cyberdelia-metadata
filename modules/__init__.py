@@ -1,44 +1,33 @@
 import asyncio
 import functools
+import inspect
 import nodes as _comfy_nodes
 from comfy_execution.utils import get_executing_context
 
 from . import hook
-from .hook import pre_execute, pre_get_input_data
 import execution
 
 
-def _make_async_safe_wrapper(function, prefunction):
-    if asyncio.iscoroutinefunction(function):
+def _wrap_prompt_executor(function):
+    if inspect.iscoroutinefunction(function):
         @functools.wraps(function)
         async def async_run(*args, **kwargs):
-            try:
-                prefunction(*args, **kwargs)
-            except Exception:
-                pass
-            return await function(*args, **kwargs)
+            with hook.capture_prompt(*args, **kwargs):
+                return await function(*args, **kwargs)
         return async_run
-    else:
-        @functools.wraps(function)
-        def sync_run(*args, **kwargs):
-            try:
-                prefunction(*args, **kwargs)
-            except Exception:
-                pass
+
+    @functools.wraps(function)
+    def sync_run(*args, **kwargs):
+        with hook.capture_prompt(*args, **kwargs):
             return function(*args, **kwargs)
-        return sync_run
+    return sync_run
 
 
-# Wrap PromptExecutor.execute so pre_execute fires before each generation.
-execution.PromptExecutor.execute = _make_async_safe_wrapper(
-    execution.PromptExecutor.execute, pre_execute
-)
-
-# Wrap get_input_data so pre_get_input_data fires (sets current_save_image_node_id).
-if hasattr(execution, "get_input_data"):
-    execution.get_input_data = _make_async_safe_wrapper(
-        execution.get_input_data, pre_get_input_data
-    )
+# ComfyUI 0.48 calls execute_async directly. On versions exposing it, the
+# synchronous execute method delegates to it, so wrap the shared entry point.
+_executor = execution.PromptExecutor
+_entry_point = "execute_async" if hasattr(_executor, "execute_async") else "execute"
+setattr(_executor, _entry_point, _wrap_prompt_executor(getattr(_executor, _entry_point)))
 
 
 # ---------------------------------------------------------------------------
