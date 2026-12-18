@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from .runtime import current_run, find_save_node
 from .defs.captures import CAPTURE_FIELD_LIST
+from .defs.ext.comfyui_negpip_zimage import NEGPIP_CLASSES
 from .defs.meta import MetaField
 from .defs.formatters import calc_lora_hash, calc_model_hash, extract_embedding_names, extract_embedding_hashes
 from .utils.log import print_warning
@@ -305,15 +306,10 @@ _DYNAMIC_TEXT_NODES = {
     "randomlora":           ["extra_trigger_words"],
 }
 
-# Custom conditioning nodes whose CONDITIONING outputs correspond to original
-# text inputs. The output slot is significant: Z-Image NegPiP also exposes a
-# compiled STRING on slot 3, but metadata should preserve the user's separate
-# positive and negative prompts from slots 1 and 2.
+# Both NegPiP nodes expose a compiled STRING on slot 3. Use the original
+# inputs for the positive and negative CONDITIONING outputs on slots 1 and 2.
 _CONDITIONING_TEXT_INPUT_SLOT_MAP = {
-    "ZImageNegPipPrompt": {
-        1: "positive",
-        2: "negative",
-    },
+    **{name: {1: "positive", 2: "negative"} for name in NEGPIP_CLASSES},
     # Prompt Format + Encode returns CONDITIONING on slot 0 and keeps the
     # original/formattable source on its `text` input.
     "CyberdeliaPromptFormatEncode": {
@@ -335,7 +331,7 @@ _CONDITIONING_TEXT_OUTPUT_SLOT_MAP = {
 # conditioning outputs. This also recovers NegPiP's negative text when a
 # sampler intentionally leaves its optional negative socket disconnected.
 _PROMPT_PAIR_INPUT_MAP = {
-    "ZImageNegPipPrompt": ("positive", "negative"),
+    **{name: ("positive", "negative") for name in NEGPIP_CLASSES},
     **{name: ("base_prompt", "negative_prompt") for name in COMPOSER_CLASSES},
 }
 
@@ -663,6 +659,9 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
             )
             if resolved:
                 return resolved
+        # An empty NegPiP input must never fall back to compiled_prompt.
+        if src_class in NEGPIP_CLASSES:
+            return None
 
     # ── Known conditioning pass-through node ─────────────────────────────
     # This must run before the generic runtime-cache short-circuit below.
@@ -672,24 +671,22 @@ def _follow_conditioning_to_clip_text(cond_value, prompt, outputs, _depth=0, bat
     if passthrough_slot_map is not None:
         follow_key = passthrough_slot_map.get(out_slot)
         follow_value = src_inputs.get(follow_key) if follow_key else None
+        if follow_key and src_class in {"Context Big (rgthree)", "Context (rgthree)"}:
+            # An empty conditioning branch stays empty. Scanning sibling
+            # text inputs here can copy the quality tag into the negative.
+            if not _is_link(follow_value):
+                base_ctx = src_inputs.get("base_ctx")
+                if _is_link(base_ctx):
+                    follow_value = [base_ctx[0], out_slot]
+            return _follow_conditioning_to_clip_text(
+                follow_value, prompt, outputs, _depth + 1, batch_index
+            )
         if _is_link(follow_value):
             result = _follow_conditioning_to_clip_text(
                 follow_value, prompt, outputs, _depth + 1, batch_index
             )
             if result is not None:
                 return result
-        elif src_class in {"Context Big (rgthree)", "Context (rgthree)"}:
-            base_ctx = src_inputs.get("base_ctx")
-            if _is_link(base_ctx):
-                result = _follow_conditioning_to_clip_text(
-                    [base_ctx[0], out_slot],
-                    prompt,
-                    outputs,
-                    _depth + 1,
-                    batch_index,
-                )
-                if result is not None:
-                    return result
 
     # ── Runtime-resolved text from any node that pushed it ────────────────
     # Nodes that compute their final text at runtime (LLM-based prompt
@@ -832,6 +829,21 @@ def _find_guider_node_with_conditioning(node_id, prompt):
     return None, None
 
 
+def _upstream_prompt_pair(node_id, prompt, outputs, batch_index):
+    """Recover the nearest pair when a sampler or guider omits a prompt input."""
+    for _, source_id, source in _walk_upstream_nodes(node_id, prompt):
+        source_class = source.get("class_type")
+        if source_class in COMPOSER_CLASSES:
+            return _composer_prompt_pair(source_id, source, prompt, outputs, batch_index)
+        if source_class in _PROMPT_PAIR_INPUT_MAP:
+            inputs = source.get("inputs", {})
+            return tuple(
+                _resolve_text_from_graph(inputs.get(key), prompt, outputs, batch_index=batch_index)
+                for key in _PROMPT_PAIR_INPUT_MAP[source_class]
+            )
+    return None, None
+
+
 def _find_prompt_texts(prompt, outputs, batch_index=0, sampler_node_id=None):
     """
     Walk the prompt graph to find the positive and negative prompt strings.
@@ -906,44 +918,16 @@ def _find_prompt_texts(prompt, outputs, batch_index=0, sampler_node_id=None):
                 node_inputs.get("negative"), prompt, outputs, batch_index=batch_index
             )
 
-            # NegPiP patches the model and deliberately leaves CyberKrea's
-            # optional negative socket open. Walk only this sampler's ancestry
-            # and recover the original two source strings from the nearest
-            # known prompt-pair node.
-            if not pos_text or not neg_text:
-                prompt_sources = sorted(
-                    (
-                        (distance, source_id, source_node)
-                        for distance, source_id, source_node
-                        in _walk_upstream_nodes(node_id, prompt)
-                        if source_node.get("class_type")
-                        in _PROMPT_PAIR_INPUT_MAP
-                    ),
-                    key=lambda item: item[0],
+            # NegPiP can patch the model with the negative socket left open.
+            # Preserve explicit zeroed conditioning (the empty string).
+            if pos_text is None or neg_text is None:
+                source_positive, source_negative = _upstream_prompt_pair(
+                    node_id, prompt, outputs, batch_index
                 )
-                for _, source_id, source_node in prompt_sources:
-                    if source_node.get("class_type") in COMPOSER_CLASSES:
-                        source_positive, source_negative = _composer_prompt_pair(
-                            source_id, source_node, prompt, outputs, batch_index)
-                        pos_text = pos_text or source_positive
-                        neg_text = neg_text or source_negative
-                        break
-                    positive_key, negative_key = _PROMPT_PAIR_INPUT_MAP[
-                        source_node.get("class_type")
-                    ]
-                    source_inputs = source_node.get("inputs", {})
-                    source_positive = _resolve_text_from_graph(
-                        source_inputs.get(positive_key), prompt, outputs,
-                        batch_index=batch_index,
-                    )
-                    source_negative = _resolve_text_from_graph(
-                        source_inputs.get(negative_key), prompt, outputs,
-                        batch_index=batch_index,
-                    )
-                    pos_text = pos_text or source_positive
-                    neg_text = neg_text or source_negative
-                    if pos_text or neg_text:
-                        break
+                if pos_text is None:
+                    pos_text = source_positive
+                if neg_text is None:
+                    neg_text = source_negative
             if pos_text or neg_text:
                 return pos_text, neg_text
 
@@ -980,11 +964,10 @@ def _find_prompt_texts(prompt, outputs, batch_index=0, sampler_node_id=None):
                     negative_input,
                     prompt, outputs, batch_index=batch_index
                 )
-                if not neg_text and _is_link(positive_input):
-                    for _, source_id, source_node in _walk_upstream_nodes(str(positive_input[0]), prompt):
-                        if source_node.get("class_type") in COMPOSER_CLASSES:
-                            _, neg_text = _composer_prompt_pair(source_id, source_node, prompt, outputs, batch_index)
-                            break
+                if neg_text is None and _is_link(positive_input):
+                    _, neg_text = _upstream_prompt_pair(
+                        positive_input[0], prompt, outputs, batch_index
+                    )
                 if pos_text or neg_text:
                     return pos_text, neg_text
 
